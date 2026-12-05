@@ -143,11 +143,15 @@ class SettingsSeeder extends Seeder
 
             // ===== Weather Alerts =====
             ['key' => 'alerts.enabled', 'value' => '0', 'type' => 'boolean', 'group' => 'alerts', 'description' => 'Enable weather alerts/warnings'],
-            ['key' => 'alerts.source', 'value' => 'europe', 'type' => 'select', 'group' => 'alerts', 'description' => 'Alert data source', 'options' => 'europe:Meteoalarm (Europe),usa:NWS (USA),canada:Environment Canada,uk:Met Office (UK),australia:BOM (Australia)'],
+            ['key' => 'alerts.source', 'value' => 'europe', 'type' => 'select', 'group' => 'alerts', 'description' => 'Alert data source', 'options' => 'europe:Meteoalarm (Europe),dwd:DWD (Germany),usa:NWS (USA),canada:Environment Canada,uk:Met Office (UK),australia:BOM (Australia)'],
             
             // Europe (Meteoalarm) settings
             ['key' => 'alerts.region_code', 'value' => '', 'type' => 'string', 'group' => 'alerts', 'description' => 'Meteoalarm region code (e.g., NL011 for Noord-Holland)'],
             ['key' => 'alerts.region_name', 'value' => '', 'type' => 'string', 'group' => 'alerts', 'description' => 'Friendly region name for alerts display (optional)'],
+
+            // Germany (DWD) settings
+            ['key' => 'alerts.dwd_state', 'value' => 'BY', 'type' => 'string', 'group' => 'alerts', 'description' => 'DWD federal state code (e.g., BY, NRW, BE)'],
+            ['key' => 'alerts.dwd_region', 'value' => '', 'type' => 'string', 'group' => 'alerts', 'description' => 'DWD district/city name or 9-digit WarnCell ID (optional)'],
             
             // USA (NWS) settings  
             ['key' => 'alerts.us_state', 'value' => 'NY', 'type' => 'string', 'group' => 'alerts', 'description' => 'US state code (e.g., NY, CA, TX)'],
@@ -202,13 +206,13 @@ class SettingsSeeder extends Seeder
             // ===== Radar =====
             ['key' => 'radar.enabled', 'value' => '1', 'type' => 'boolean', 'group' => 'radar', 'description' => 'Enable rain radar display'],
             ['key' => 'radar.url', 'value' => 'https://cdn.knmi.nl/knmi/map/page/weer/actueel-weer/neerslagradar/WWWRADARTMP_loop.gif', 'type' => 'string', 'group' => 'radar', 'description' => 'Radar animation URL'],
-            ['key' => 'radar.provider', 'value' => 'rainviewer', 'type' => 'select', 'group' => 'radar', 'description' => 'Radar provider', 'options' => 'knmi:KNMI,buienradar:Buienradar,rainviewer:RainViewer'],
+            ['key' => 'radar.provider', 'value' => 'rainviewer', 'type' => 'select', 'group' => 'radar', 'description' => 'Radar provider', 'options' => 'knmi:KNMI,buienradar:Buienradar,dwd:DWD,rainviewer:RainViewer'],
             ['key' => 'radar.rainviewer_zoom', 'value' => '7', 'type' => 'integer', 'group' => 'radar', 'description' => 'RainViewer map zoom level (0=world, 1-7; max 7 as of 2026)'],
             ['key' => 'radar.rainviewer_mode', 'value' => 'api', 'type' => 'select', 'group' => 'radar', 'description' => 'RainViewer display mode', 'options' => 'api:API (animated map),iframe:Iframe embed'],
             ['key' => 'radar.frame_delay', 'value' => '1000', 'type' => 'select', 'group' => 'radar', 'description' => 'Animation speed between radar frames. Slower = fewer requests, less chance of rate limiting.', 'options' => '500:Fast (500ms),800:Normal (800ms),1000:Balanced (1000ms),1500:Slow (1500ms),2000:Very slow (2000ms)'],
             ['key' => 'radar.card_sources', 'value' => '', 'type' => 'string', 'group' => 'radar', 'description' => 'Additional radar sources to show on the radar page, besides the main provider'],
             ['key' => 'radar.use_proxy', 'value' => '0', 'type' => 'boolean', 'group' => 'radar', 'description' => 'Use server-side tile caching. Prevents rate limiting and CORS issues. WARNING: May not work on shared hosting due to security restrictions (508 errors). Recommended for VPS/dedicated servers only.'],
-            ['key' => 'radar.widget_provider', 'value' => '', 'type' => 'select', 'group' => 'radar', 'description' => 'Widget radar provider (leave empty to use main provider)', 'options' => ':Use main provider,knmi:KNMI,buienradar:Buienradar,rainviewer:RainViewer'],
+            ['key' => 'radar.widget_provider', 'value' => '', 'type' => 'select', 'group' => 'radar', 'description' => 'Widget radar provider (leave empty to use main provider)', 'options' => ':Use main provider,knmi:KNMI,buienradar:Buienradar,dwd:DWD,rainviewer:RainViewer'],
             ['key' => 'radar.widget_rainviewer_mode', 'value' => 'api', 'type' => 'select', 'group' => 'radar', 'description' => 'Widget RainViewer display mode', 'options' => 'api:API (animated map),iframe:Iframe embed'],
             ['key' => 'radar.widget_future_frames_provider', 'value' => 'auto', 'type' => 'select', 'group' => 'radar', 'description' => 'Provider used for dashboard future radar frames', 'options' => 'auto:Auto,none:Disabled,knmi:KNMI,noaa:NOAA (US)'],
 
@@ -261,7 +265,7 @@ class SettingsSeeder extends Seeder
             ['key' => 'navigation.alerts_enabled', 'value' => '1', 'type' => 'boolean', 'group' => 'navigation', 'description' => 'Show Alerts in navigation and allow route access'],
 
             // ===== Forecast Settings =====
-            ['key' => 'forecast.default_source', 'value' => 'fct_yrno_block.php', 'type' => 'select', 'group' => 'forecast', 'description' => 'Default forecast source', 'options' => 'fct_yrno_block.php:Yr.no,fct_wu_block.php:Weather Underground,fct_darksky_block.php:OpenWeatherMap,fct_wxsim_block.php:WXSIM,fct_ec_block.php:Environment Canada,fct_tempest_block.php:WeatherFlow Tempest,fct_aemet_block.php:AEMET,fct_dwd_block.php:DWD'],
+            ['key' => 'forecast.default_source', 'value' => 'fct_yrno_block.php', 'type' => 'select', 'group' => 'forecast', 'description' => 'Default forecast source', 'options' => 'fct_yrno_block.php:Yr.no,fct_wu_block.php:Weather Underground,fct_darksky_block.php:OpenWeatherMap,fct_wxsim_block.php:WXSIM,fct_ec_block.php:Environment Canada,fct_tempest_block.php:WeatherFlow Tempest,fct_aemet_block.php:AEMET,fct_dwd_block.php:DWD,fct_knmi_block.php:KNMI HARMONIE via Open-Meteo'],
             ['key' => 'forecast.sky_source', 'value' => 'ccn_metar_block.php', 'type' => 'select', 'group' => 'forecast', 'description' => 'Sky conditions source', 'options' => 'ccn_metar_block.php:METAR,ccn_ec_block.php:Environment Canada,ccn_noaa_block.php:NOAA'],
             // DWD MOSMIX. The station is optional: left empty the nearest one
             // to the station coordinates is used.

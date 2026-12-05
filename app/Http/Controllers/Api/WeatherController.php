@@ -11,10 +11,12 @@ use App\Services\AirQuality\WaqiService;
 use App\Services\Astronomy\SunMoonService;
 use App\Services\Aviation\MetarService;
 use App\Services\OpenData\KnmiNowcastService;
+use App\Services\OpenData\KnmiWmsConfig;
 use App\Services\OpenData\KnmiWmsService;
 use App\Services\Radar\RadarFutureFramesService;
 use App\Services\Dashboard\DashboardPayloadService;
 use App\Services\Forecast\ForecastServiceFactory;
+use App\Services\Forecast\KnmiHarmonieService;
 use App\Contracts\Nlg\Narrator;
 use App\Services\Nlg\ForecastNlgCacheService;
 use App\Support\StatTileRegistry;
@@ -300,8 +302,30 @@ class WeatherController extends Controller
             'fct_tempest_block.php' => 'WeatherFlow Tempest',
             'fct_aemet_block.php' => 'AEMET (Agencia Estatal de Meteorología)',
             'fct_dwd_block.php' => 'DWD (Deutscher Wetterdienst)',
+            'fct_knmi_block.php' => KnmiHarmonieService::SOURCE_LABEL,
         ];
         $sourceName = $sourceNames[$source] ?? 'Yr.no (Norwegian Meteorological Institute)';
+        $sourceNote = null;
+
+        if ($source === 'fct_knmi_block.php') {
+            $sourceNote = KnmiHarmonieService::sourceNote();
+            $stationTz = Setting::timezone();
+            $referenceTime = null;
+            if (is_array($forecastData) && ! empty($forecastData['updated_at']) && is_string($forecastData['updated_at'])) {
+                try {
+                    $referenceTime = Carbon::parse($forecastData['updated_at']);
+                } catch (\Throwable) {
+                    $referenceTime = null;
+                }
+            }
+
+            foreach ($daily as &$day) {
+                if (! empty($day['date']) && is_string($day['date'])) {
+                    $day['source'] = KnmiHarmonieService::sourceLabelForDate($day['date'], $referenceTime, $stationTz);
+                }
+            }
+            unset($day);
+        }
 
         return response()->json([
             'success' => true,
@@ -311,6 +335,7 @@ class WeatherController extends Controller
             ],
             'meta' => [
                 'forecast_source' => $sourceName,
+                'forecast_source_note' => $sourceNote,
                 'nlg' => [
                     'enabled' => true, // NLG is always enabled (deterministic)
                     'ai_enabled' => $nlgEnabled,
@@ -1263,6 +1288,7 @@ class WeatherController extends Controller
                 'luftdaten_noise_sensor_id' => Setting::getValue('luftdaten_noise.sensor_id', ''),
                 'index_type' => $indexType,
                 'pollen_openmeteo_enabled' => (bool) Setting::getValue('pollen.openmeteo_enabled', true),
+                'pollen_dwd_enabled'       => (bool) Setting::getValue('pollen.dwd_enabled', false),
                 'pollen_google_enabled'    => (bool) Setting::getValue('pollen.google_enabled', false),
                 'pollen_ambee_enabled'     => (bool) Setting::getValue('pollen.ambee_enabled', false),
             ],
@@ -1486,24 +1512,36 @@ class WeatherController extends Controller
         }
 
         $metadata = Cache::get('knmi_nowcast_metadata');
-        if (!$metadata) {
-            // Self-heal on first run: metadata generation is local and does not call external APIs.
+        if (!$nowcastService->isValidMetadata($metadata)) {
             $metadata = $nowcastService->getNowcastMetadata();
-            if (!empty($metadata['times'])) {
+            if ($nowcastService->isValidMetadata($metadata)) {
                 Cache::put('knmi_nowcast_metadata', $metadata, now()->addMinutes(30));
             }
         }
-        if (!$metadata) {
+        if (!$nowcastService->isValidMetadata($metadata)) {
             return response()->json([
                 'success' => false,
                 'message' => 'Radar nowcast data not available',
                 'data' => null,
             ]);
         }
-        
+
+        $clientMetadata = $metadata;
+        if (isset($metadata['urls']) && is_array($metadata['urls'])) {
+            $proxiedUrls = [];
+            foreach ($metadata['urls'] as $time => $url) {
+                if (is_string($url) && preg_match('#^https://#i', $url)) {
+                    $proxiedUrls[$time] = '/api/radar/future-image?url=' . rawurlencode($url);
+                } else {
+                    $proxiedUrls[$time] = $url;
+                }
+            }
+            $clientMetadata['urls'] = $proxiedUrls;
+        }
+
         return response()->json([
             'success' => true,
-            'data' => $metadata,
+            'data' => $clientMetadata,
             'station' => [
                 'latitude' => Setting::latitude(),
                 'longitude' => Setting::longitude(),
@@ -1684,7 +1722,7 @@ class WeatherController extends Controller
                 'layers' => $layers,
                 'times' => $times,
                 'latest_time' => $latestTime,
-                'base_url' => 'https://anonymous.api.dataplatform.knmi.nl/wms/adaguc-server',
+                'base_url' => KnmiWmsConfig::baseUrl(),
                 'dataset' => 'msg_cpp_products',
             ],
             'station' => [
@@ -1726,12 +1764,15 @@ class WeatherController extends Controller
 
         $url = $wmsService->getWmsUrl($layer, $style, $time, null, $width, $height, $opacity);
         $legendUrl = $wmsService->getLegendUrl($layer, $style);
+        $proxiedUrl = '/api/radar/future-image?url='.rawurlencode($url);
+        $proxiedLegendUrl = '/api/radar/future-image?url='.rawurlencode($legendUrl);
 
         return response()->json([
             'success' => true,
             'data' => [
-                'url' => $url,
-                'legend_url' => $legendUrl,
+                'url' => $proxiedUrl,
+                'legend_url' => $proxiedLegendUrl,
+                'legend' => $proxiedLegendUrl,
                 'layer_info' => $availableLayers[$layer],
             ],
         ]);

@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html @if(isset($publicAppearance['custom'])) data-custom-theme @endif data-public-theme="{{ $publicAppearance['palette'] ?? 'weathernode' }}" data-default-color-mode="{{ $publicAppearance['mode'] ?? 'dark' }}" data-color-mode="{{ ($publicAppearance['mode'] ?? 'dark') === 'light' ? 'light' : 'dark' }}" lang="{{ $jsLocale ?? app()->getLocale() }}" class="{{ ($publicAppearance['mode'] ?? 'dark') === 'light' ? '' : 'dark' }} has-weather-bg">
+<html @if(isset($publicAppearance['custom'])) data-custom-theme @endif data-public-theme="{{ $publicAppearance['palette'] ?? 'weathernode' }}" data-default-color-mode="{{ $publicAppearance['mode'] ?? 'dark' }}" data-default-layout="{{ $publicAppearance['layout'] ?? 'standard' }}" data-layout="{{ $publicAppearance['layout'] ?? 'standard' }}" data-layout-dashboard data-color-mode="{{ ($publicAppearance['mode'] ?? 'dark') === 'light' ? 'light' : 'dark' }}" lang="{{ $jsLocale ?? app()->getLocale() }}" class="{{ ($publicAppearance['mode'] ?? 'dark') === 'light' ? '' : 'dark' }} has-weather-bg">
 @php
     $activeLocale = $activeLocale ?? app()->getLocale();
     $activeUnits = $activeUnits ?? 'metric';
@@ -489,6 +489,7 @@
 @endphp
 <head>
     <x-public-theme-head />
+    <script type="application/json" id="kiosk-station-layout">@json(\App\Support\PublicAppearance::dashboardForVisitor())</script>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     @php
@@ -876,6 +877,13 @@
             'Season',
             'Sensor',
             'Settings',
+            'Quick stats',
+            'Current weather',
+            'Indoor',
+            'Extra temperatures',
+            'Advertisement',
+            'Narrower',
+            'Wider',
             'Shallow',
             'Showers',
             'Small hail',
@@ -1129,8 +1137,8 @@
 
         <!-- Status Bar: Last Updated, Alert summary & Refresh -->
         {{-- On mobile wraps to 2 rows: row-1 = status+button, row-2 = alert summary --}}
-        <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5 mb-4 px-3 py-2 rounded-lg border transition-colors"
-             :class="alerts.length === 0 ? 'bg-ui-overlay/5 border-ui-line/10' : ''"
+        <div id="dashboard-status-bar" class="flex flex-wrap items-center gap-x-3 gap-y-1.5 mb-4 px-3 py-2 rounded-lg border transition-colors"
+             :class="{ 'has-alerts': alerts.length > 0, 'bg-ui-overlay/5 border-ui-line/10': alerts.length === 0 }"
              :style="alerts.length > 0 ? 'background:' + (alerts[0]?.severity_color||'#FBEA55') + '14; border-color:' + (alerts[0]?.severity_color||'#FBEA55') + '40' : ''">
 
             <!-- Left: refresh / last-updated / live — row 1 left on mobile, row 1 left on desktop -->
@@ -1222,7 +1230,7 @@
         @include('weather.partials.quick-stats')
 
         <!-- Main Grid -->
-        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-12 gap-4">
+        <div id="dashboard-main-grid" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-12 gap-4">
             
 	            <!-- LEFT COLUMN - Sortable -->
 		            <div id="sortable-left-column" class="col-span-1 md:col-span-1 lg:col-span-4 space-y-4">
@@ -4619,21 +4627,21 @@
                 <div class="flex items-center justify-between mb-4">
                     <h3 class="font-semibold">🛰️ {{ __('Precipitation radar') }}</h3>
                     @php
-                        $radarProvider = \App\Models\Setting::getValue('radar.provider', 'rainviewer');
+                        $mainRadarProvider = \App\Models\Setting::getValue('radar.provider', 'rainviewer');
+                        $widgetProvider = \App\Models\Setting::getValue('radar.widget_provider', '');
+                        $radarProvider = $widgetProvider ?: $mainRadarProvider;
                         $providerLabels = [
                             'knmi' => 'KNMI',
                             'buienradar' => 'Buienradar',
+                            'dwd' => 'DWD',
                             'rainviewer' => 'RainViewer'
                         ];
                         $providerLabel = $providerLabels[$radarProvider] ?? 'KNMI';
                     @endphp
-                    <span class="text-xs text-ui-muted">{{ $providerLabel }}</span>
+                    <span class="text-xs text-ui-muted" x-text="radarFrameProviderLabel || @js($providerLabel)">{{ $providerLabel }}</span>
                 </div>
                 <div data-theme-surface="dark" class="aspect-video bg-black/30 rounded-xl overflow-hidden relative">
                     @php
-                        // Check if widget has separate provider setting
-                        $widgetProvider = \App\Models\Setting::getValue('radar.widget_provider', '');
-                        $radarProvider = $widgetProvider ?: \App\Models\Setting::getValue('radar.provider', 'rainviewer');
                         $radarUrl = \App\Models\Setting::getValue('radar.url', '');
                         $stationLat = \App\Models\Setting::latitude();
                         $stationLon = \App\Models\Setting::longitude();
@@ -4690,8 +4698,11 @@
 	                            $isFlatTheme = (($siteTheme ?? 'fx') === 'flat');
 	                            $buienradarStaticUrl = 'https://api.buienradar.nl/image/1.0/radarmapnl?w=500&h=512';
 	                            $knmiStaticUrl = 'https://cdn.knmi.nl/knmi/map/page/weer/actueel-weer/neerslagradar/WWWRADARPRE_loop.gif';
+	                            $dwdLoopUrl = 'https://www.dwd.de/DWD/wetter/radar/radfilm_brd_akt.gif';
+	                            $dwdStaticUrl = 'https://www.dwd.de/DWD/wetter/radar/rad_brd_akt.jpg';
 
-	                            $resolvedRadarUrl = is_string($radarUrl) ? trim($radarUrl) : '';
+	                            $usingSeparateWidgetProvider = $widgetProvider !== '' && $widgetProvider !== $mainRadarProvider;
+	                            $resolvedRadarUrl = (!$usingSeparateWidgetProvider && is_string($radarUrl)) ? trim($radarUrl) : '';
 	                            $useRainviewerFallback = false;
 
 	                            if ($resolvedRadarUrl === '') {
@@ -4699,6 +4710,7 @@
 	                                $resolvedRadarUrl = match($radarProvider) {
 	                                    'buienradar' => $buienradarStaticUrl,
 	                                    'knmi' => $knmiStaticUrl,
+	                                    'dwd' => $dwdLoopUrl,
 	                                    default => '', // Will trigger RainViewer fallback
 	                                };
 
@@ -4709,9 +4721,11 @@
 	                            }
 
 	                            // Flat mode is a low-power mode: avoid animated loop GIF radars.
-	                            if (!$useRainviewerFallback && $isFlatTheme && is_string($resolvedRadarUrl) && str_contains($resolvedRadarUrl, '_loop.gif')) {
-	                                $resolvedRadarUrl = $buienradarStaticUrl;
+	                            if (!$useRainviewerFallback && $isFlatTheme && is_string($resolvedRadarUrl) && str_contains($resolvedRadarUrl, '.gif')) {
+	                                $resolvedRadarUrl = $radarProvider === 'dwd' ? $dwdStaticUrl : $buienradarStaticUrl;
 	                            }
+
+	                            $widgetRegionLabel = $radarProvider === 'dwd' ? __('Germany') : __('Netherlands');
 	                        @endphp
 	                        @if($useRainviewerFallback)
 	                            {{-- RainViewer iframe as worldwide fallback --}}
@@ -4737,7 +4751,7 @@
 	                                 decoding="async"
 	                                 onerror="this.parentElement.innerHTML='<div class=\'absolute inset-0 flex items-center justify-center text-ui-subtle\'>🛰️ {{ __('Radar not available') }}</div>'">
 	                            <div data-theme-surface="dark" class="absolute bottom-2 left-2 text-xs bg-black/50 px-2 py-1 rounded">
-	                                📍 {{ __('Netherlands') }}
+	                                📍 {{ $widgetRegionLabel }}
 	                            </div>
 	                        @else
 	                            <div class="absolute inset-0 flex items-center justify-center text-ui-subtle">🛰️ {{ __('Radar not available') }}</div>
@@ -4985,9 +4999,7 @@
                         <div class="text-sm text-ui-muted text-center py-2">
                             <p>✓ {{ __('No active alerts') }}</p>
                             @php
-                                $alertsRegionCode = \App\Models\Setting::getValue('alerts.region_code', '');
-                                $alertsRegionName = \App\Models\Setting::getValue('alerts.region_name', '');
-                                $alertsRegionLabel = $alertsRegionName !== '' ? $alertsRegionName : (config('meteoalarm_regions.regions')[$alertsRegionCode] ?? $alertsRegionCode);
+                                $alertsRegionLabel = \App\Services\Alerts\AlertServiceFactory::configuredRegionLabel();
                             @endphp
                             <p class="text-xs mt-1">{{ $alertsRegionLabel }}</p>
                         </div>
@@ -5049,9 +5061,7 @@
                     <div class="text-sm text-ui-muted text-center py-2">
                         <p>✓ {{ __('No active alerts') }}</p>
                         @php
-                            $alertsRegionCode = \App\Models\Setting::getValue('alerts.region_code', '');
-                            $alertsRegionName = \App\Models\Setting::getValue('alerts.region_name', '');
-                            $alertsRegionLabel = $alertsRegionName !== '' ? $alertsRegionName : (config('meteoalarm_regions.regions')[$alertsRegionCode] ?? $alertsRegionCode);
+                            $alertsRegionLabel = \App\Services\Alerts\AlertServiceFactory::configuredRegionLabel();
                         @endphp
                         <p class="text-xs mt-1">{{ $alertsRegionLabel }}</p>
                     </div>
@@ -5136,6 +5146,7 @@
     <div x-cloak
          x-show="showCookieBanner"
          x-transition.opacity.duration.250ms
+         data-public-cookie-banner
          class="fixed inset-x-0 bottom-24 lg:bottom-4 px-4"
          google-side-rail-overlap="true"
          style="z-index: 2147483000;">

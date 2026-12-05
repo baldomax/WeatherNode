@@ -10,12 +10,19 @@ use App\Services\Weather\EcowittPushParser;
 use App\Services\Weather\Normalization\WeatherReadingWriter;
 use App\Services\Weather\SunshineHoursCalculator;
 use App\Services\Ads\AdsConsentService;
+use App\Services\Alerts\AlertServiceFactory;
+use App\Services\Alerts\DwdAlertService;
 use App\Services\Dashboard\DashboardPayloadService;
 use App\Services\Mail\MailConfigService;
 use App\Services\Nlg\NlgProviderModelDiscovery;
+use App\Services\OpenData\KnmiWmsConfig;
 use App\Services\OpenData\OpenDataProviderRegistry;
+use App\Services\Pollen\DwdPollenService;
 use App\Services\Radar\RadarFutureFramesService;
 use App\Services\Tide\TideServiceFactory;
+use App\Services\Forecast\AemetService;
+use App\Services\Forecast\EnvironmentCanadaService;
+use App\Services\Forecast\KnmiHarmonieService;
 use App\Support\AviationScene;
 use App\Support\CustomTheme;
 use App\Support\MenuFeatureMap;
@@ -25,6 +32,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\Http;
@@ -511,6 +519,34 @@ class SettingsController extends Controller
         } else {
             $settings = $settings->sortBy('key');
         }
+
+        $disabledSelectOptions = [];
+
+        if ($group === 'forecast') {
+            $regionalSources = $this->regionalForecastSources();
+
+            $settings = $settings->map(function (Setting $setting) use (&$disabledSelectOptions, $regionalSources) {
+                if ($setting->key !== 'forecast.default_source') {
+                    return $setting;
+                }
+
+                $setting->options = $this->forecastSourceOptionsForStation((string) ($setting->options ?? ''), $regionalSources);
+
+                $disabled = [];
+                foreach ($regionalSources as $sourceKey => $info) {
+                    if (! $info['covers'] && (string) $setting->value !== $sourceKey) {
+                        $disabled[] = $sourceKey;
+                    }
+                }
+
+                if ($disabled !== []) {
+                    $disabledSelectOptions[$setting->key] = $disabled;
+                }
+
+                return $setting;
+            });
+        }
+
         $historySync = $group === 'history' ? $this->getHistorySyncStatus() : null;
         $wuSyncConfig = $group === 'history' ? $this->getWuSyncConfig() : null;
         $schedulerStatus = in_array($group, ['history', 'scheduler'], true) ? $this->getSchedulerStatus() : null;
@@ -539,6 +575,7 @@ class SettingsController extends Controller
             'schedulerTasks' => $schedulerTasks,
             'timezones' => $timezones,
             'radarFutureFrameProviders' => $radarFutureFrameProviders,
+            'disabledSelectOptions' => $disabledSelectOptions,
             'ecowitt' => $group === 'ecowitt' ? EcowittSettingsController::pageData() : null,
             'netatmo' => $group === 'netatmo' ? NetatmoSettingsController::pageData() : null,
         ]);
@@ -745,6 +782,22 @@ class SettingsController extends Controller
             );
         }
 
+        if ($group === 'forecast') {
+            $requestedSource = (string) $request->input('forecast_default_source', '');
+            $regionalSources = $this->regionalForecastSources();
+
+            if (isset($regionalSources[$requestedSource])
+                && Setting::getValue('forecast.default_source') !== $requestedSource
+                && ! $regionalSources[$requestedSource]['covers']) {
+                throw ValidationException::withMessages([
+                    'forecast_default_source' => __(':source is only available for stations inside the :region coverage area.', [
+                        'source' => $regionalSources[$requestedSource]['label'],
+                        'region' => $regionalSources[$requestedSource]['region'],
+                    ]),
+                ]);
+            }
+        }
+
         if ($group === 'radar') {
             // Checkboxes: an empty selection posts nothing at all, so this
             // cannot be folded into the generic loop, which only writes keys
@@ -908,6 +961,60 @@ class SettingsController extends Controller
                 'error' => $e->getMessage(),
             ]);
         }
+    }
+
+    /**
+     * Forecast sources whose coverage is geographically restricted.
+     *
+     * @return array<string, array{covers: bool, label: string, region: string}>
+     */
+    private function regionalForecastSources(): array
+    {
+        return [
+            'fct_knmi_block.php' => [
+                'covers' => KnmiHarmonieService::coversStation(),
+                'label' => 'KNMI HARMONIE',
+                'region' => 'KNMI Europe',
+            ],
+            'fct_ec_block.php' => [
+                'covers' => EnvironmentCanadaService::coversStation(),
+                'label' => 'Environment Canada',
+                'region' => 'Canada',
+            ],
+            'fct_aemet_block.php' => [
+                'covers' => AemetService::coversStation(),
+                'label' => 'AEMET',
+                'region' => 'Spain',
+            ],
+        ];
+    }
+
+    /**
+     * Keep geographically restricted forecast sources visible outside their
+     * coverage area with a notice (and disabled in the select unless already
+     * selected) so admins understand why they are unavailable.
+     *
+     * @param  array<string, array{covers: bool, label: string, region: string}>  $regionalSources
+     */
+    private function forecastSourceOptionsForStation(string $options, array $regionalSources): string
+    {
+        $pairs = [];
+        foreach (array_map('trim', explode(',', $options)) as $pair) {
+            if ($pair === '') {
+                continue;
+            }
+
+            $key = explode(':', $pair, 2)[0];
+            if (isset($regionalSources[$key]) && ! $regionalSources[$key]['covers']) {
+                $pairs[] = $pair.' (outside station coverage)';
+
+                continue;
+            }
+
+            $pairs[] = $pair;
+        }
+
+        return implode(',', $pairs);
     }
 
     /**
@@ -1383,6 +1490,9 @@ class SettingsController extends Controller
             'customTheme' => CustomTheme::stored(),
             'publishedCustomTheme' => CustomTheme::stored(true),
             'visitorPalettes' => PublicAppearance::visitorPalettes(),
+            'dashboardLayout' => PublicAppearance::storedDashboardLayout(),
+            'dashboardPublished' => PublicAppearance::dashboardPublished(),
+            'dashboardVisitorArrange' => PublicAppearance::visitorsMayArrangeDashboard(),
             'allGroups' => $this->groups,
         ]);
     }
@@ -1396,9 +1506,12 @@ class SettingsController extends Controller
             'appearance_theme' => ['required', 'in:fx,flat'],
             'appearance_palette' => ['sometimes', 'required', Rule::in(array_merge(array_keys(PublicAppearance::PALETTES), CustomTheme::stored() ? ['custom'] : []))],
             'appearance_color_mode' => ['sometimes', 'required', Rule::in(PublicAppearance::MODES)],
+            'appearance_layout' => ['sometimes', 'required', Rule::in(PublicAppearance::STATION_LAYOUTS)],
             'appearance_visitor_palettes_present' => ['sometimes', 'accepted'],
             'appearance_visitor_palettes' => ['sometimes', 'array', 'max:5'],
             'appearance_visitor_palettes.*' => ['required', 'string', 'distinct', Rule::in(array_merge(array_keys(PublicAppearance::PALETTES), CustomTheme::stored(true) ? ['custom'] : []))],
+            'appearance_dashboard_published' => ['sometimes', 'boolean'],
+            'appearance_dashboard_visitor_arrange' => ['sometimes', 'boolean'],
         ]);
         // Older clients posting only FX/Flat retain their existing colour settings.
         DB::transaction(function () use ($validated) {
@@ -1409,9 +1522,14 @@ class SettingsController extends Controller
             if (($validated['appearance_palette'] ?? null) === 'custom' && ! isset(PublicAppearance::settings()['custom'])) {
                 Setting::setValue('appearance.active_custom_theme', CustomTheme::stored(), 'json', 'appearance');
             }
-            foreach (['theme', 'palette', 'color_mode'] as $field) {
+            foreach (['theme', 'palette', 'color_mode', 'layout'] as $field) {
                 if (array_key_exists('appearance_'.$field, $validated)) {
                     Setting::setValue('appearance.'.$field, $validated['appearance_'.$field], 'select', 'appearance');
+                }
+            }
+            foreach (['dashboard_published', 'dashboard_visitor_arrange'] as $flag) {
+                if (array_key_exists('appearance_'.$flag, $validated)) {
+                    Setting::setValue('appearance.'.$flag, (bool) $validated['appearance_'.$flag], 'boolean', 'appearance');
                 }
             }
         });
@@ -1423,11 +1541,31 @@ class SettingsController extends Controller
     }
 
     /**
+     * Store the dashboard arrangement and show it to visitors who switch to Dashboard.
+     * Appearance settings can hide it again.
+     */
+    public function updateDashboardLayout(Request $request)
+    {
+        $payload = $request->json()->all() ?: $request->all();
+        $layout = PublicAppearance::normalizeDashboardLayout($payload);
+        if ($layout === null) {
+            throw ValidationException::withMessages([
+                'items' => __('The dashboard layout is not valid.'),
+            ]);
+        }
+        Setting::setValue('appearance.dashboard_layout', $layout, 'json', 'appearance');
+        Setting::setValue('appearance.dashboard_published', true, 'boolean', 'appearance');
+        $this->clearSettingsCache();
+
+        return response()->json(['ok' => true]);
+    }
+
+    /**
      * Weather alerts configuration page
      */
     public function alerts()
     {
-        $sources = \App\Services\Alerts\AlertServiceFactory::getSources();
+        $sources = AlertServiceFactory::getSources();
         $currentSource = Setting::getValue('alerts.source', 'europe');
         
         // Get current settings for all regions
@@ -1438,6 +1576,10 @@ class SettingsController extends Controller
             // Europe (Meteoalarm)
             'region_code' => Setting::getValue('alerts.region_code', ''),
             'region_name' => Setting::getValue('alerts.region_name', ''),
+
+            // Germany (DWD)
+            'dwd_state' => Setting::getValue('alerts.dwd_state', 'BY'),
+            'dwd_region' => Setting::getValue('alerts.dwd_region', ''),
             
             // USA (NWS)
             'us_state' => Setting::getValue('alerts.us_state', 'NY'),
@@ -1456,7 +1598,7 @@ class SettingsController extends Controller
 
         // Test current service
         $testResult = null;
-        $alertService = \App\Services\Alerts\AlertServiceFactory::make();
+        $alertService = AlertServiceFactory::make();
         try {
             $alerts = $alertService->fetchAlerts();
             $testResult = [
@@ -1487,7 +1629,10 @@ class SettingsController extends Controller
         // Region/state/zone codes are forwarded to external alert APIs; restrict
         // them to the expected alphanumeric form (defence in depth / data hygiene).
         $request->validate([
+            'source'         => ['nullable', 'string', Rule::in(array_keys(AlertServiceFactory::getSources()))],
             'region_code'    => ['nullable', 'string', 'max:32', 'regex:/^[A-Za-z0-9_-]*$/'],
+            'dwd_state'      => ['nullable', 'string', 'max:8', 'regex:/^[A-Za-z]*$/'],
+            'dwd_region'     => ['nullable', 'string', 'max:80', 'regex:/^[\p{L}\p{N}\s.,\-\/()]*$/u'],
             'us_state'       => ['nullable', 'string', 'max:8',  'regex:/^[A-Za-z]*$/'],
             'us_zone'        => ['nullable', 'string', 'max:16', 'regex:/^[A-Za-z0-9]*$/'],
             'province'       => ['nullable', 'string', 'max:8',  'regex:/^[A-Za-z]*$/'],
@@ -1496,28 +1641,80 @@ class SettingsController extends Controller
             'au_state'       => ['nullable', 'string', 'max:16', 'regex:/^[A-Za-z]*$/'],
         ]);
 
-        Setting::setValue('alerts.enabled', $request->boolean('alerts_enabled') ? '1' : '0', 'boolean', 'alerts');
-        Setting::setValue('alerts.source', $request->input('source', 'europe'), 'select', 'alerts');
+        $previousEnabled = (bool) Setting::getValue('alerts.enabled', true);
+        $previousConfig = [
+            'source' => (string) Setting::getValue('alerts.source', 'europe'),
+            'region_code' => (string) Setting::getValue('alerts.region_code', ''),
+            'dwd_state' => strtoupper(trim((string) Setting::getValue('alerts.dwd_state', 'BY'))),
+            'dwd_region' => trim((string) Setting::getValue('alerts.dwd_region', '')),
+            'us_state' => strtoupper((string) Setting::getValue('alerts.us_state', 'NY')),
+            'us_zone' => (string) Setting::getValue('alerts.us_zone', ''),
+            'province' => strtoupper((string) Setting::getValue('alerts.province', 'ON')),
+            'ca_region_code' => strtolower((string) Setting::getValue('alerts.ca_region_code', 'on-143')),
+            'uk_region' => strtolower((string) Setting::getValue('alerts.uk_region', 'se')),
+            'au_state' => strtolower((string) Setting::getValue('alerts.au_state', 'nsw')),
+        ];
+
+        $newEnabled = $request->boolean('alerts_enabled');
+        $newConfig = [
+            'source' => (string) $request->input('source', 'europe'),
+            'region_code' => (string) $request->input('region_code', ''),
+            'dwd_state' => strtoupper(trim((string) $request->input('dwd_state', 'BY'))),
+            'dwd_region' => trim((string) $request->input('dwd_region', '')),
+            'us_state' => strtoupper((string) $request->input('us_state', 'NY')),
+            'us_zone' => (string) $request->input('us_zone', ''),
+            'province' => strtoupper((string) $request->input('province', 'ON')),
+            'ca_region_code' => strtolower((string) $request->input('ca_region_code', 'on-143')),
+            'uk_region' => strtolower((string) $request->input('uk_region', 'se')),
+            'au_state' => strtolower((string) $request->input('au_state', 'nsw')),
+        ];
+
+        Setting::setValue('alerts.enabled', $newEnabled ? '1' : '0', 'boolean', 'alerts');
+        Setting::setValue('alerts.source', $newConfig['source'], 'select', 'alerts');
         
         // Europe (Meteoalarm)
-        Setting::setValue('alerts.region_code', $request->input('region_code', ''), 'string', 'alerts');
+        Setting::setValue('alerts.region_code', $newConfig['region_code'], 'string', 'alerts');
         Setting::setValue('alerts.region_name', $request->input('region_name', ''), 'string', 'alerts');
+
+        // Germany (DWD)
+        Setting::setValue('alerts.dwd_state', $newConfig['dwd_state'], 'string', 'alerts');
+        Setting::setValue('alerts.dwd_region', $newConfig['dwd_region'], 'string', 'alerts');
         
         // USA (NWS)
-        Setting::setValue('alerts.us_state', strtoupper($request->input('us_state', 'NY')), 'string', 'alerts');
-        Setting::setValue('alerts.us_zone', $request->input('us_zone', ''), 'string', 'alerts');
+        Setting::setValue('alerts.us_state', $newConfig['us_state'], 'string', 'alerts');
+        Setting::setValue('alerts.us_zone', $newConfig['us_zone'], 'string', 'alerts');
         
         // Canada
-        Setting::setValue('alerts.province', strtoupper($request->input('province', 'ON')), 'string', 'alerts');
-        Setting::setValue('alerts.ca_region_code', strtolower($request->input('ca_region_code', 'on-143')), 'string', 'alerts');
+        Setting::setValue('alerts.province', $newConfig['province'], 'string', 'alerts');
+        Setting::setValue('alerts.ca_region_code', $newConfig['ca_region_code'], 'string', 'alerts');
         
         // UK
-        Setting::setValue('alerts.uk_region', strtolower($request->input('uk_region', 'se')), 'string', 'alerts');
+        Setting::setValue('alerts.uk_region', $newConfig['uk_region'], 'string', 'alerts');
         
         // Australia
-        Setting::setValue('alerts.au_state', strtolower($request->input('au_state', 'nsw')), 'string', 'alerts');
+        Setting::setValue('alerts.au_state', $newConfig['au_state'], 'string', 'alerts');
 
         $this->clearSettingsCache();
+
+        $configChanged = $previousConfig !== $newConfig;
+        if (! $newEnabled) {
+            Cache::forget('weather_alerts');
+        } elseif ($configChanged || ! $previousEnabled) {
+            Cache::forget('weather_alerts');
+            Cache::forget(DwdAlertService::FEED_CACHE_KEY);
+
+            try {
+                $service = AlertServiceFactory::make();
+                if ($service->fetchAlerts() !== null) {
+                    Cache::put('weather_alerts', $service->getActiveAlerts(), now()->addMinutes(30));
+                }
+            } catch (\Throwable $e) {
+                Log::warning('Failed to refresh alerts cache after settings update', [
+                    'source' => $newConfig['source'],
+                    'error' => $e->getMessage(),
+                ]);
+            }
+        }
 
         return redirect()
             ->route('admin.settings.alerts')
@@ -2453,6 +2650,7 @@ class SettingsController extends Controller
         $forecastMeta = [
             'fct_aemet_block.php' => ['name' => 'Forecast (AEMET)', 'group' => 'aemet', 'enabled' => !empty(Setting::getValue('aemet.api_key', ''))],
             'fct_dwd_block.php' => ['name' => 'Forecast (DWD)', 'group' => 'dwd', 'enabled' => (bool) Setting::getValue('opendata.dwd.enabled', false)],
+            'fct_knmi_block.php' => ['name' => 'Forecast (KNMI HARMONIE)', 'group' => 'forecast', 'enabled' => KnmiHarmonieService::coversStation()],
             'fct_yrno_block.php' => ['name' => 'Forecast (Yr.no)', 'group' => 'yrno', 'enabled' => true],
             'fct_darksky_block.php' => ['name' => 'Forecast (OpenWeatherMap)', 'group' => 'openweathermap', 'enabled' => !empty(Setting::getValue('openweathermap.api_key', ''))],
             'fct_wu_block.php' => ['name' => 'Forecast (Weather Underground)', 'group' => 'wunderground', 'enabled' => !empty(Setting::getValue('wunderground.api_key', ''))],
@@ -2554,6 +2752,7 @@ class SettingsController extends Controller
                 'schedule' => 'Hourly',
                 'description' => 'Refresh pollen forecast and risk categories.',
                 'enabled' => (bool) Setting::getValue('pollen.openmeteo_enabled', true)
+                    || (bool) Setting::getValue('pollen.dwd_enabled', false)
                     || (bool) Setting::getValue('pollen.google_enabled', false)
                     || (bool) Setting::getValue('pollen.ambee_enabled', false),
                 'log' => storage_path('logs/poll-pollen.log'),
@@ -2923,6 +3122,8 @@ class SettingsController extends Controller
         Setting::setValue('radar.nowcast_autoplay', $request->boolean('radar_nowcast_autoplay'), 'boolean', 'radar');
         Setting::setValue('radar.widget_future_frames_enabled', $request->boolean('radar_widget_future_frames_enabled'), 'boolean', 'radar');
         Setting::setValue('radar.widget_future_frames_provider', $futureFramesProvider, 'string', 'radar');
+
+        $this->updateKnmiWmsApiKey($request);
     }
 
     /**
@@ -2937,6 +3138,31 @@ class SettingsController extends Controller
         Setting::setValue('satellite.wms_default_opacity', $request->input('satellite_wms_default_opacity', 70), 'integer', 'satellite');
         Setting::setValue('satellite.wms_animation_speed', $request->input('satellite_wms_animation_speed', 0.5), 'float', 'satellite');
         Setting::setValue('satellite.wms_auto_refresh', $request->input('satellite_wms_auto_refresh', 15), 'integer', 'satellite');
+
+        $this->updateKnmiWmsApiKey($request);
+    }
+
+    /**
+     * Save or clear the optional encrypted KNMI Data Platform WMS API key.
+     */
+    private function updateKnmiWmsApiKey(Request $request): void
+    {
+        if ($request->boolean('knmi_wms_api_key_clear')) {
+            KnmiWmsConfig::saveApiKey(null);
+
+            return;
+        }
+
+        if (! $request->has('knmi_wms_api_key')) {
+            return;
+        }
+
+        $rawKey = trim((string) $request->input('knmi_wms_api_key', ''));
+        if ($rawKey === '' || preg_match('/^\*+$/', $rawKey)) {
+            return;
+        }
+
+        KnmiWmsConfig::saveApiKey($rawKey);
     }
 
     /**
@@ -3074,16 +3300,50 @@ class SettingsController extends Controller
      */
     private function updatePollenSettings(Request $request): void
     {
-        Setting::setValue('pollen.openmeteo_enabled', $request->input('pollen_openmeteo_enabled') === '1', 'boolean', 'pollen');
-        Setting::setValue('pollen.google_enabled', $request->input('pollen_google_enabled') === '1', 'boolean', 'pollen');
-        Setting::setValue('pollen.ambee_enabled', $request->input('pollen_ambee_enabled') === '1', 'boolean', 'pollen');
+        $request->validate([
+            'pollen_dwd_region_id' => ['nullable', 'integer', Rule::in(array_keys(DwdPollenService::REGIONS))],
+        ]);
+
+        $previousConfig = [
+            'openmeteo' => (bool) Setting::getValue('pollen.openmeteo_enabled', true),
+            'dwd' => (bool) Setting::getValue('pollen.dwd_enabled', false),
+            'dwd_region_id' => (int) Setting::getValue('pollen.dwd_region_id', 121),
+            'google' => (bool) Setting::getValue('pollen.google_enabled', false),
+            'ambee' => (bool) Setting::getValue('pollen.ambee_enabled', false),
+        ];
+
+        $newConfig = [
+            'openmeteo' => $request->input('pollen_openmeteo_enabled') === '1',
+            'dwd' => $request->input('pollen_dwd_enabled') === '1',
+            'dwd_region_id' => $request->filled('pollen_dwd_region_id')
+                ? (int) $request->input('pollen_dwd_region_id')
+                : $previousConfig['dwd_region_id'],
+            'google' => $request->input('pollen_google_enabled') === '1',
+            'ambee' => $request->input('pollen_ambee_enabled') === '1',
+        ];
+
+        Setting::setValue('pollen.openmeteo_enabled', $newConfig['openmeteo'], 'boolean', 'pollen');
+        Setting::setValue('pollen.dwd_enabled', $newConfig['dwd'], 'boolean', 'pollen');
+        if ($request->filled('pollen_dwd_region_id')) {
+            Setting::setValue('pollen.dwd_region_id', $newConfig['dwd_region_id'], 'integer', 'pollen');
+        }
+        Setting::setValue('pollen.google_enabled', $newConfig['google'], 'boolean', 'pollen');
+        Setting::setValue('pollen.ambee_enabled', $newConfig['ambee'], 'boolean', 'pollen');
         Setting::setValue('pollen.cache_minutes', (int) $request->input('pollen_cache_minutes', 60), 'integer', 'pollen');
 
+        $keysChanged = false;
         if ($request->filled('pollen_google_api_key')) {
             Setting::setValue('pollen.google_api_key', $request->input('pollen_google_api_key'), 'encrypted', 'pollen');
+            $keysChanged = true;
         }
         if ($request->filled('pollen_ambee_api_key')) {
             Setting::setValue('pollen.ambee_api_key', $request->input('pollen_ambee_api_key'), 'encrypted', 'pollen');
+            $keysChanged = true;
+        }
+
+        if ($previousConfig !== $newConfig || $keysChanged) {
+            Cache::forget('pollen_forecast');
+            Cache::forget(DwdPollenService::FEED_CACHE_KEY);
         }
     }
 
